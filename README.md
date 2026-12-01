@@ -63,6 +63,36 @@ NVIDIA is right with the same calls.
 Chrome on Vulkan is not an option on Windows (Chrome's WebGPU backend flag takes default / d3d11 / opengles / swiftshader), and
 on D3D11 FXC fails to compile another kernel of the recording, so those were not compared.
 
+## storageBarrier (suggested in crbug 587973845 #6): no effect
+
+The Chromium triage closed the report as Won't Fix with the suggestion to try `storageBarrier`. The replay page has two variants
+that edit `PlanKernel` before the replay (each edit must match the recorded shader exactly once, or the page refuses to run):
+
+- `replay.html?variant=storagebarrier`: `storageBarrier()` before the 2nd and the 3rd Huffman build (`AssignCodes`), between the
+  builds that reuse the 16 counters;
+- `replay.html?variant=storagebarrier-all`: also inside every build, after zeroing the counters and after counting into them
+  (4 barriers).
+
+WGSL allows `storageBarrier()` only in uniform control flow, and these builds follow per-invocation branches, so **Chrome (Tint)
+rejects the shader**: "'storageBarrier' must only be called from uniform control flow" (the note points at `if (!v_117)`, a
+branch on a value read from storage). naga accepts it, so **Firefox runs the barriers on the RX 590**:
+
+| GPU | Browser | Variant | Result |
+|---|---|---|---|
+| AMD Radeon RX 590, driver 31.0.21925.1001 | Firefox 161.0, D3D12 | none (baseline) | **affected**: PNG `ee572ce0` |
+| AMD Radeon RX 590, driver 31.0.21925.1001 | Firefox 161.0, D3D12 | `storagebarrier` | **affected, 3 of 3 runs**: the same PNG `ee572ce0`, every readback equal to the recording |
+| AMD Radeon RX 590, driver 31.0.21925.1001 | Firefox 161.0, D3D12 | `storagebarrier-all` | **affected, 3 of 3 runs**: the same PNG `ee572ce0`, every readback equal to the recording |
+| AMD Radeon RX 590, driver 31.0.21925.1001 | Chrome 158.0.8127.89, D3D12 | `storagebarrier` | **shader rejected** (uniform control flow), as on NVIDIA |
+
+Fresh browser profile per run, 0 WebGPU errors in the Firefox runs, no hangs or device loss. The barriers do not change a single
+byte of the output. Raw reports: [`results/2026-12-01-storagebarrier-rx590.md`](results/2026-12-01-storagebarrier-rx590.md).
+
+This is what WGSL's memory model predicts: WGSL follows the Vulkan Memory Model (WGSL 14.5), where accesses by one invocation
+through one reference (one binding, WGSL 14.5.2) are location-ordered by program order with no availability or visibility
+operations, and a read sees the latest such write ("Visible-To"). Each invocation's 16 counters sit in its own region of the
+storage buffer (offset `invocation * ScratchInts`), no other invocation touches them, and the stale values the RX 590 returns
+are that same invocation's own earlier counts, so there is nothing for a barrier between invocations to order.
+
 ## The simple page: results so far
 
 | GPU | Browser | Result |
