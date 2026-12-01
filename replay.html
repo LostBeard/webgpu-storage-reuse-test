@@ -36,10 +36,42 @@
   document.getElementById('browser').textContent = navigator.userAgent;
   const reads = [];
   const lines = [];
+  // ?variant=... edits the faulty kernel (PlanKernel, the shader that calls AssignCodes_61841_m1 three times) before the replay.
+  // Each edit is an exact text insert that must match once, or the page refuses to run (no silent fallback to the original).
+  //   storagebarrier      storageBarrier() before the 2nd and the 3rd Huffman build (the suggestion in crbug 587973845 #6)
+  //   storagebarrier-all  as above, plus inside every build: after zeroing the 16 counters and after counting into them
+  // WGSL allows storageBarrier() only in uniform control flow; these calls follow per-invocation branches, so Chrome (Tint)
+  // rejects the shader, while Firefox (naga 29 accepts it) runs it on the GPU.
+  const BUILD2 = '                AssignCodes_61841_m1(0, v_600, v_3126, v_601, v_15);';
+  const BUILD3 = '                AssignCodes_61841_m1(0, v_602, v_3129, v_603, v_15);';
+  const AFTER_ZERO = '    let v_2841 : i32 = i32(0);\n    v_2842 = v_2841;\n    loop {';
+  const AFTER_COUNT = '    let v_3000 = &param3[(i32(_sp_4) + ((hv0_vo) + (v_2824)))];';
+  const VARIANTS = {
+    'storagebarrier': [[BUILD2, '                storageBarrier();\n'], [BUILD3, '                storageBarrier();\n']],
+    'storagebarrier-all': [[BUILD2, '                storageBarrier();\n'], [BUILD3, '                storageBarrier();\n'],
+                           [AFTER_ZERO, '    storageBarrier();\n'], [AFTER_COUNT, '    storageBarrier();\n']],
+  };
+  const variant = new URLSearchParams(location.search).get('variant');
+  let applied = 0;
+  const mapShader = code => {
+    if (!variant || !code.includes('fn AssignCodes_61841_m1(')) return code;
+    for (const [anchor, before] of VARIANTS[variant]) {
+      const n = code.split(anchor).length - 1;
+      if (n !== 1) throw new Error(`variant ${variant}: anchor found ${n} times, expected 1: ${anchor.trim().slice(0, 60)}`);
+      code = code.replace(anchor, before + anchor);
+    }
+    applied++;
+    return code;
+  };
   try {
     if (!navigator.gpu) throw new Error('no navigator.gpu: this browser has no WebGPU');
+    if (variant && !VARIANTS[variant]) throw new Error('unknown variant: ' + variant + ' (known: ' + Object.keys(VARIANTS).join(', ') + ')');
     const t0 = performance.now();
-    const R = await replayTrace('traces/png_first_encode_rx590.jsonl', { onRead: (i, bytes, hash) => reads.push({ i, bytes, hash }) });
+    const R = await replayTrace('traces/png_first_encode_rx590.jsonl', { mapShader, onRead: (i, bytes, hash) => reads.push({ i, bytes, hash }) });
+    if (variant) {
+      if (applied !== 1) throw new Error(`variant ${variant}: applied to ${applied} shaders, expected 1 (PlanKernel)`);
+      lines.push(`Variant: ${variant} (PlanKernel edited: ${VARIANTS[variant].length} storageBarrier() calls inserted)`);
+    }
     const ai = (R.adapter && R.adapter.info) || {};
     const adapterText = `${ai.vendor || '?'} / ${ai.architecture || '?'} / ${ai.device || '?'} / ${ai.description || '?'}`;
     document.getElementById('adapter').textContent = adapterText;
@@ -49,6 +81,8 @@
     if (R.droppedFeatures && R.droppedFeatures.length) lines.push('Features this adapter lacks, not requested: ' + R.droppedFeatures.join(', '));
     if (R.loweredLimits && R.loweredLimits.length) lines.push('Limits lowered to what this adapter supports: ' + R.loweredLimits.join(', '));
     if (R.errors.length) lines.push('First errors: ' + R.errors.slice(0, 3).join(' | '));
+    // an edited kernel this browser will not compile gives no verdict (its PNG would be whatever the failed pipeline left)
+    if (variant && R.errors.length) throw new Error(`this browser REJECTED the ${variant} variant's shader, so it never ran: ${R.errors[0].slice(0, 300)}`);
     // the PNG: the large readback; its length is the 4-byte readback before it (little-endian)
     let png = null;
     for (let k = 1; k < reads.length; k++) {
